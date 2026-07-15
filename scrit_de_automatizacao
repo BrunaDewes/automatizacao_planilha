@@ -1,0 +1,1232 @@
+const COL = {
+  DATA: 1,
+  UNIDADE: 2,
+  NOME: 3,
+  TELEFONE: 4,
+  ORIGEM: 5,
+  ORIGEM_ANUNCIO: 6,
+  RETORNOU: 7,
+  STATUS: 8,
+  CONV_CST: 9,
+  ESPECIALISTA: 10,
+  OBJ_CST: 11,
+  CONV_TTO: 12,
+  OBJ_TTO: 13,
+  ID: 14,
+  IGNORAR: 15,
+  TTO_NUM: 16
+};
+
+const ATIVAR_RETORNO_MENSAGEM = false;
+
+const CONFIG = {
+  SUBDOMINIO: "cbenefisiofw",
+  NOME_ABA_GERAL: "ENTRADA_LEADS",
+  NOME_ABA_RESUMO: "RESUMO_CONTROLE",
+  MAX_PAGES: 5,
+  LIMITE_POR_PAGINA: 50,
+  DATA_MINIMA: new Date(2026, 0, 1)
+};
+
+const COR_TEXTO_CLARA = "#ffffff";
+const COR_TEXTO_ESCURO = "#000000";
+
+const CORES_UNIDADE = {
+  "FORA": { bg: "#6a1b9a", fg: COR_TEXTO_CLARA },
+  "ITC": { bg: "#2e7d32", fg: COR_TEXTO_CLARA },
+  "TRATA": { bg: "#c62828", fg: COR_TEXTO_CLARA },
+  "SMO": { bg: "#ef6c00", fg: COR_TEXTO_CLARA },
+  "O2 MEDICAL": { bg: "#f472b6", fg: COR_TEXTO_CLARA },
+  "DESINTERESSE": { bg: "#7ec1f7", fg: COR_TEXTO_CLARA }
+};
+
+const CORES_RETORNO = {
+  "Retornou": { bg: "#ec4899", fg: COR_TEXTO_CLARA },
+  "Não Retornou": { bg: "#86efac", fg: COR_TEXTO_ESCURO },
+  "Nao Retornou": { bg: "#86efac", fg: COR_TEXTO_ESCURO }
+};
+
+const CORES_STATUS = {
+  "Frios": { bg: "#7ec1f7", fg: COR_TEXTO_CLARA },
+  "Desqualificado": { bg: "#bbe69e", fg: COR_TEXTO_CLARA },
+  "Consulta realizada": { bg: "#fdd835", fg: COR_TEXTO_ESCURO },
+  "Consulta agendada": { bg: "#e53935", fg: COR_TEXTO_CLARA },
+  "Consulta desmarcada": { bg: "#43a047", fg: COR_TEXTO_CLARA },
+  "Em cadência": { bg: "#1565c0", fg: COR_TEXTO_CLARA },
+  "Nutrição": { bg: "#FCC391", fg: COR_TEXTO_CLARA },
+  "Polissonografia": { bg: "#8b5cf6", fg: COR_TEXTO_CLARA },
+  "CPAP": { bg: "#0891b2", fg: COR_TEXTO_CLARA },
+  "Outros": { bg: "#fcd9fc", fg: COR_TEXTO_ESCURO }
+};
+
+const CORES_CONV_TTO = {
+  "Sim": { bg: "#2e7d32", fg: COR_TEXTO_CLARA },
+  "Não": { bg: "#c62828", fg: COR_TEXTO_CLARA },
+  "Nao": { bg: "#c62828", fg: COR_TEXTO_CLARA }
+};
+
+const CORES_ORIGEM = {
+  "Anúncios redes sociais": { bg: "#7e22ce", fg: COR_TEXTO_CLARA },
+  "Google Ads": { bg: "#2563eb", fg: COR_TEXTO_CLARA },
+  "Anúncio telefone": { bg: "#0891b2", fg: COR_TEXTO_CLARA },
+  "Whatsapp": { bg: "#16a34a", fg: COR_TEXTO_CLARA },
+  "Indicação paciente": { bg: "#ca8a04", fg: COR_TEXTO_CLARA },
+  "Encaminhamento médico": { bg: "#0f766e", fg: COR_TEXTO_CLARA },
+  "Site": { bg: "#4f46e5", fg: COR_TEXTO_CLARA },
+  "Rádio": { bg: "#be123c", fg: COR_TEXTO_CLARA },
+  "Outros": { bg: "#64748b", fg: COR_TEXTO_CLARA },
+  "Vazio": { bg: "#e5e7eb", fg: COR_TEXTO_ESCURO }
+};
+
+function importarLeadsKommo() {
+  Logger.log("Importacao iniciada em: " + new Date());
+
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = obterAbaGeral_(ss);
+    const dados = sheet.getDataRange().getValues();
+
+    if (!dados || !dados.length) {
+      Logger.log("Planilha sem dados.");
+      return;
+    }
+
+    const mapaStatus = buscarMapaStatus();
+    const mapaIds = {};
+    const ignorados = new Set();
+    const cacheContatos = {};
+    const idsProcessados = new Set();
+
+    const idsDuplicadosNaPlanilha = new Set();
+
+    dados.slice(1).forEach((linha, index) => {
+      const idLead = String(linha[COL.ID - 1] || "").trim();
+      const ignorar = String(linha[COL.IGNORAR - 1] || "").toLowerCase().trim();
+
+      if (!idLeadValido_(idLead)) return;
+
+      if (ignorar === "sim" || ignorar === "true") {
+        ignorados.add(idLead);
+        return;
+      }
+
+      if (mapaIds[idLead] !== undefined) {
+        idsDuplicadosNaPlanilha.add(idLead);
+        return;
+      }
+
+      mapaIds[idLead] = index + 1;
+    });
+
+    if (idsDuplicadosNaPlanilha.size > 0) {
+      Logger.log("IDs duplicados já existentes na planilha: " + Array.from(idsDuplicadosNaPlanilha).join(", "));
+    }
+
+    let page = 1;
+    let continuar = true;
+
+    const novasLinhas = [];
+    const linhasAlteradas = [];
+
+    while (continuar && page <= CONFIG.MAX_PAGES) {
+      const url = `https://${CONFIG.SUBDOMINIO}.kommo.com/api/v4/leads?with=contacts&order[created_at]=desc&limit=${CONFIG.LIMITE_POR_PAGINA}&page=${page}`;
+      const json = apiGet(url);
+
+      if (!json) {
+        Logger.log(`Pagina ${page}: resposta vazia da API. Interrompendo importacao sem quebrar.`);
+        break;
+      }
+
+      const leads = json._embedded?.leads || [];
+      Logger.log(`Pagina ${page}: ${leads.length} leads`);
+
+      if (!leads.length) break;
+
+      for (const lead of leads) {
+        const criado = new Date(lead.created_at * 1000);
+
+        if (criado < CONFIG.DATA_MINIMA) {
+          continuar = false;
+          break;
+        }
+
+        const id = String(lead.id);
+
+        if (ignorados.has(id)) continue;
+        if (idsProcessados.has(id)) continue;
+
+        idsProcessados.add(id);
+
+        const contato = buscarContatoDoLead(lead, cacheContatos);
+        const nome = lead.name || "";
+        const telefone = extrairTelefone(lead, contato);
+        const origem = normalizarOrigem(extrairOrigem(lead));
+        const origemAnuncio = extrairOrigemAnuncioKommo(lead);
+        const retornou = extrairRetornouKommo(lead);
+        const status = traduzirStatus(lead, mapaStatus);
+        const unidade = extrairUnidade(lead);
+        const especialista = extrairEspecialista(lead);
+
+        const nomeStatusOriginal = normalizarTextoComparacao_(mapaStatus[lead.status_id] || "");
+
+        let converteuTTO = "";
+        if (
+          nomeStatusOriginal.includes("fechamento") ||
+          nomeStatusOriginal.includes("tratamento iniciado") ||
+          nomeStatusOriginal.includes("tratamento contratado") ||
+          nomeStatusOriginal.includes("sessoes iniciadas")
+        ) {
+          converteuTTO = "Sim";
+        } else if (
+          nomeStatusOriginal.includes("em negociacao") ||
+          nomeStatusOriginal.includes("tratamento nao convertido") ||
+          nomeStatusOriginal.includes("nao convertido")
+        ) {
+          converteuTTO = "Não";
+        }
+
+        const indice = mapaIds[id];
+
+        if (indice !== undefined) {
+          const linhaAtual = dados[indice];
+          const novaLinha = [...linhaAtual];
+
+          novaLinha[COL.DATA - 1] = criado;
+          novaLinha[COL.UNIDADE - 1] = linhaAtual[COL.UNIDADE - 1] || unidade;
+          novaLinha[COL.NOME - 1] = nome;
+          novaLinha[COL.TELEFONE - 1] = normalizarTelefone(linhaAtual[COL.TELEFONE - 1] || telefone);
+
+          const origemAtual = linhaAtual[COL.ORIGEM - 1];
+          novaLinha[COL.ORIGEM - 1] = normalizarOrigem(origemAtual || origem);
+
+          if (origemAnuncio) {
+            novaLinha[COL.ORIGEM_ANUNCIO - 1] = origemAnuncio;
+          }
+
+          if (retornou) {
+            novaLinha[COL.RETORNOU - 1] = retornou;
+          }
+
+          if (linhaAtual[COL.STATUS - 1] === "Consulta realizada") {
+            novaLinha[COL.STATUS - 1] = "Consulta realizada";
+          } else {
+            novaLinha[COL.STATUS - 1] = status;
+          }
+
+          novaLinha[COL.ESPECIALISTA - 1] = linhaAtual[COL.ESPECIALISTA - 1] || especialista;
+
+          if (!linhaAtual[COL.CONV_TTO - 1]) {
+            novaLinha[COL.CONV_TTO - 1] = converteuTTO;
+          }
+
+          novaLinha[COL.TTO_NUM - 1] = novaLinha[COL.CONV_TTO - 1] === "Sim" ? 1 : "";
+
+          const mudou = JSON.stringify(linhaAtual) !== JSON.stringify(novaLinha);
+
+          if (mudou) {
+            dados[indice] = novaLinha;
+            linhasAlteradas.push(indice);
+          }
+        } else {
+          const novaLinha = Array(dados[0].length).fill("");
+
+          novaLinha[COL.DATA - 1] = criado;
+          novaLinha[COL.UNIDADE - 1] = unidade;
+          novaLinha[COL.NOME - 1] = nome;
+          novaLinha[COL.TELEFONE - 1] = normalizarTelefone(telefone);
+          novaLinha[COL.ORIGEM - 1] = origem;
+          novaLinha[COL.ORIGEM_ANUNCIO - 1] = origemAnuncio;
+          novaLinha[COL.RETORNOU - 1] = retornou;
+          novaLinha[COL.STATUS - 1] = status;
+          novaLinha[COL.ESPECIALISTA - 1] = especialista;
+          novaLinha[COL.CONV_TTO - 1] = converteuTTO;
+          novaLinha[COL.TTO_NUM - 1] = converteuTTO === "Sim" ? 1 : "";
+          novaLinha[COL.ID - 1] = id;
+
+          novasLinhas.push(novaLinha);
+          mapaIds[id] = dados.length + novasLinhas.length - 1;
+        }
+      }
+
+      page++;
+      Utilities.sleep(300);
+    }
+
+    dados.forEach((linha, i) => {
+      if (i === 0) return;
+      linha[COL.ORIGEM - 1] = normalizarOrigem(linha[COL.ORIGEM - 1]);
+      linha[COL.TELEFONE - 1] = normalizarTelefone(linha[COL.TELEFONE - 1]);
+    });
+
+    linhasAlteradas.forEach(indice => {
+      const linha = dados[indice];
+      sheet.getRange(indice + 1, 1, 1, dados[0].length).setValues([linha]);
+    });
+
+    if (novasLinhas.length > 0) {
+      sheet.getRange(sheet.getLastRow() + 1, 1, novasLinhas.length, novasLinhas[0].length)
+        .setValues(novasLinhas);
+    }
+
+    Logger.log("Resumo nao atualizado automaticamente nesta execucao.");
+    Logger.log(`Importacao concluida. Alteradas: ${linhasAlteradas.length}. Novas: ${novasLinhas.length}.`);
+  } catch (e) {
+    Logger.log("Erro na importacao: " + e.message);
+    throw e;
+  }
+}
+
+
+function obterAbaGeral_(ss) {
+  const aba = ss.getSheetByName(CONFIG.NOME_ABA_GERAL);
+  if (!aba) {
+    throw new Error(`A aba geral "${CONFIG.NOME_ABA_GERAL}" nao foi encontrada.`);
+  }
+  return aba;
+}
+
+function apiGet(url) {
+  const MAX_TENTATIVAS = 3;
+
+  for (let tentativa = 1; tentativa <= MAX_TENTATIVAS; tentativa++) {
+    const response = UrlFetchApp.fetch(url, {
+      method: "get",
+      muteHttpExceptions: true,
+      headers: {
+        Authorization: "Bearer " + getAccessToken()
+      }
+    });
+
+    const status = response.getResponseCode();
+    const body = response.getContentText();
+
+    if (status < 200 || status >= 300) {
+      Logger.log(`Erro API ${status} | Tentativa ${tentativa} | URL: ${url} | Body: ${body}`);
+
+      if (tentativa < MAX_TENTATIVAS) {
+        Utilities.sleep(1000 * tentativa);
+        continue;
+      }
+
+      throw new Error(`Falha na API Kommo. HTTP ${status}`);
+    }
+
+    if (!body || !body.trim()) {
+      Logger.log(`Resposta vazia da API | Tentativa ${tentativa} | URL: ${url}`);
+
+      if (tentativa < MAX_TENTATIVAS) {
+        Utilities.sleep(1000 * tentativa);
+        continue;
+      }
+
+      return null;
+    }
+
+    try {
+      return JSON.parse(body);
+    } catch (e) {
+      Logger.log(`JSON invalido | Tentativa ${tentativa} | URL: ${url} | Body: ${body}`);
+
+      if (tentativa < MAX_TENTATIVAS) {
+        Utilities.sleep(1000 * tentativa);
+        continue;
+      }
+
+      throw new Error("A API Kommo retornou JSON invalido.");
+    }
+  }
+
+  return null;
+}
+
+function getAccessToken() {
+  const token = PropertiesService.getScriptProperties().getProperty("KOMMO_ACCESS_TOKEN");
+  if (!token) {
+    throw new Error("A propriedade KOMMO_ACCESS_TOKEN nao foi configurada no Script Properties.");
+  }
+  return token;
+}
+
+function normalizarTextoComparacao_(valor) {
+  return String(valor || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+function extrairCampoCustomPorNome_(lead, nomesPossiveis) {
+  const campos = lead.custom_fields_values || [];
+
+  for (const campo of campos) {
+    const nomeCampo = normalizarTextoComparacao_(campo.field_name);
+    if (!nomeCampo) continue;
+
+    const bate = nomesPossiveis.some(nome => nomeCampo.includes(normalizarTextoComparacao_(nome)));
+    if (!bate) continue;
+
+    return String(campo.values?.[0]?.value || "").trim();
+  }
+
+  return "";
+}
+
+function extrairOrigemAnuncioKommo(lead) {
+  return extrairCampoCustomPorNome_(lead, [
+    "origem do anuncio",
+    "origem anuncio"
+  ]);
+}
+
+function extrairRetornouKommo(lead) {
+  const valor = extrairCampoCustomPorNome_(lead, [
+    "retornou",
+    "lead retornou"
+  ]);
+
+  const texto = normalizarTextoComparacao_(valor);
+
+  if (texto === "sim") return "Retornou";
+  if (texto === "nao" || texto === "não") return "Não Retornou";
+
+  return "";
+}
+
+function extrairTelefone(lead, contato) {
+  if (lead._embedded?.contacts?.length) {
+    for (const contatoEmbed of lead._embedded.contacts) {
+      const campos = contatoEmbed.custom_fields_values || [];
+      for (const campo of campos) {
+        if (campo.field_code === "PHONE") {
+          return normalizarTelefone(campo.values?.[0]?.value || "");
+        }
+      }
+    }
+  }
+
+  const campos = contato?.custom_fields_values || [];
+  for (const campo of campos) {
+    if (campo.field_code === "PHONE") {
+      return normalizarTelefone(campo.values?.[0]?.value || "");
+    }
+  }
+
+  return "";
+}
+
+function buscarContatoDoLead(lead, cacheContatos) {
+  const contatoId = lead._embedded?.contacts?.[0]?.id;
+  if (!contatoId) return null;
+
+  if (cacheContatos[contatoId]) {
+    return cacheContatos[contatoId];
+  }
+
+  try {
+    const url = `https://${CONFIG.SUBDOMINIO}.kommo.com/api/v4/contacts/${contatoId}`;
+    const contato = apiGet(url);
+    cacheContatos[contatoId] = contato;
+    return contato;
+  } catch (e) {
+    Logger.log(`Nao foi possivel buscar contato ${contatoId} do lead ${lead.id}: ${e.message}`);
+    cacheContatos[contatoId] = null;
+    return null;
+  }
+}
+
+function extrairOrigem(lead) {
+  const campos = lead.custom_fields_values || [];
+
+  for (const campo of campos) {
+    if (!campo.field_name) continue;
+
+    const nomeCampo = campo.field_name.toLowerCase();
+    if (!nomeCampo.includes("como nos conhe")) continue;
+
+    const bruto = String(campo.values?.[0]?.value || "").toLowerCase();
+
+    if (bruto.includes("whats")) return "Whatsapp";
+    if (bruto.includes("facebook") || bruto.includes("instagram") || bruto.includes("rede")) return "Anúncios redes sociais";
+    if (bruto.includes("google")) return "Google Ads";
+    if (bruto.includes("telefone") || bruto.includes("ligação") || bruto.includes("call")) return "Anúncio telefone";
+    if (bruto.includes("indic")) return "Indicação paciente";
+    if (bruto.includes("encaminh")) return "Encaminhamento médico";
+    if (bruto.includes("site")) return "Site";
+    if (bruto.includes("rádio") || bruto.includes("radio")) return "Rádio";
+
+    return "Outros";
+  }
+
+  return "Outros";
+}
+
+function normalizarOrigem(valor) {
+  const validos = [
+    "Anúncios redes sociais",
+    "Google Ads",
+    "Anúncio telefone",
+    "Whatsapp",
+    "Indicação paciente",
+    "Encaminhamento médico",
+    "Site",
+    "Rádio",
+    "Outros"
+  ];
+
+  if (!valor) return "Outros";
+
+  const texto = String(valor).trim();
+  return validos.includes(texto) ? texto : "Outros";
+}
+
+function extrairEspecialista(lead) {
+  const campos = lead.custom_fields_values || [];
+
+  for (const campo of campos) {
+    const nomeCampo = normalizarTextoComparacao_(campo.field_name);
+    if (!nomeCampo.includes("especialista")) continue;
+
+    const valor = campo.values?.[0]?.value;
+    if (!valor) return "";
+
+    const texto = normalizarTextoComparacao_(valor);
+
+    if (texto.includes("diogo")) return "Dr. Diogo";
+    if (texto.includes("clarice")) return "Dra. Clarice";
+    if (texto.includes("mauricio")) return "Dr. Mauricio";
+    if (texto.includes("gabriela")) return "Dra. Gabriela";
+
+    return "";
+  }
+
+  return "";
+}
+
+function buscarMapaStatus() {
+  const url = `https://${CONFIG.SUBDOMINIO}.kommo.com/api/v4/leads/pipelines`;
+  const json = apiGet(url);
+
+  if (!json) {
+    Logger.log("Mapa de status nao carregado porque a API retornou vazio.");
+    return {};
+  }
+
+  const pipelines = json._embedded?.pipelines || [];
+  const mapa = {};
+
+  pipelines.forEach(pipeline => {
+    (pipeline._embedded?.statuses || []).forEach(status => {
+      mapa[status.id] = status.name;
+    });
+  });
+
+  return mapa;
+}
+
+function traduzirStatus(lead, mapaStatus) {
+  const nomeStatus = mapaStatus[lead.status_id];
+  if (!nomeStatus) return "Outros";
+
+  const nome = normalizarTextoComparacao_(nomeStatus);
+
+  if (
+    nome.includes("lead qualificado") ||
+    nome.includes("contato especialista") ||
+    nome.includes("dia 1") ||
+    nome.includes("dia 2") ||
+    nome.includes("dia 3") ||
+    nome.includes("dia") ||
+    nome.includes("semana") ||
+    nome.includes("contato em andamento") ||
+    nome.includes("em andamento")
+  ) {
+    return "Em cadência";
+  }
+
+  if (
+    nome.includes("sem resposta") ||
+    nome.includes("ultima mensagem") ||
+    nome.includes("requalificacao") ||
+    nome.includes("requalificação")
+  ) {
+    return "Nutrição";
+  }
+
+  if (nome.includes("polissonografia")) return "Polissonografia";
+  if (nome.includes("cpap")) return "CPAP";
+
+  if (
+    nome.includes("lead frio") ||
+    nome.includes("desqualificado") ||
+    nome.includes("sem retorno") ||
+    nome.includes("lista fria")
+  ) {
+    if (nome.includes("desqualificado")) return "Desqualificado";
+    return "Frios";
+  }
+
+  if (
+    nome.includes("agendamento") ||
+    nome.includes("consulta agendada")
+  ) {
+    return "Consulta agendada";
+  }
+
+  if (
+    nome.includes("consulta no show") ||
+    nome.includes("consulta desmarcada")
+  ) {
+    return "Consulta desmarcada";
+  }
+
+  if (
+    nome.includes("consulta") ||
+    nome.includes("comparecido") ||
+    nome.includes("fechamento") ||
+    nome.includes("tratamento contratado") ||
+    nome.includes("tratamento iniciado") ||
+    nome.includes("sessoes iniciadas") ||
+    nome.includes("negociação") ||
+    nome.includes("negociacao") ||
+    nome.includes("finalizado") ||
+    nome.includes("manutencao") ||
+    nome.includes("tratamento iniciado")
+  ) {
+    return "Consulta realizada";
+  }
+
+  return "Outros";
+}
+
+function extrairUnidade(lead) {
+  const tags = lead._embedded?.tags || [];
+
+  for (const tag of tags) {
+    const nome = String(tag.name || "").toLowerCase();
+
+    if (
+      nome.includes("fora de área") ||
+      nome.includes("fora da area") ||
+      nome === "fora"
+    ) {
+      return "FORA";
+    }
+
+    if (nome.includes("trata")) {
+      return "TRATA";
+    }
+
+    if (nome.includes("itc")) {
+      return "ITC";
+    }
+
+    if (
+      nome.includes("smo") ||
+      nome.includes("encaminhado para smo")
+    ) {
+      return "SMO";
+    }
+
+    if (
+      nome.includes("cpap") ||
+      nome.includes("polissonografia") ||
+      nome.includes("o2") ||
+      nome.includes("apneia")
+    ) {
+      return "O2 MEDICAL";
+    }
+
+    if (
+      nome.includes("sem interesse") ||
+      nome.includes("outros serviços") ||
+      nome.includes("sem interesse/outros serviços")
+    ) {
+      return "DESINTERESSE";
+    }
+  }
+
+  return "";
+}
+
+function esconderIgnorados() {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+  const dados = sheet.getDataRange().getValues();
+
+  for (let i = 1; i < dados.length; i++) {
+    const ignorar = String(dados[i][COL.IGNORAR - 1] || "").toLowerCase();
+
+    if (ignorar === "sim" || ignorar === "true") {
+      sheet.hideRows(i + 1);
+    }
+  }
+}
+
+function botaoIgnorarLinha() {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+  const linha = sheet.getActiveRange().getRow();
+
+  if (linha <= 1) {
+    SpreadsheetApp.getUi().alert("Não é possível ignorar o cabeçalho.");
+    return;
+  }
+
+  sheet.getRange(linha, COL.IGNORAR).setValue("SIM");
+  sheet.hideRows(linha);
+}
+
+function detectarRetornoMensagem(leadId) {
+  try {
+    const url = `https://${CONFIG.SUBDOMINIO}.kommo.com/api/v4/leads/${leadId}/notes`;
+    const json = apiGet(url);
+
+    const notes = json._embedded?.notes || [];
+
+    let clinicaFalou = false;
+
+    for (const note of notes) {
+      if (note.note_type !== "common") continue;
+
+      const texto = String(note.text || "").toLowerCase();
+      const isCliente = note.created_by === 0 || texto.includes("incoming");
+      const isClinica = note.created_by !== 0;
+
+      if (isClinica) {
+        clinicaFalou = true;
+        continue;
+      }
+
+      if (clinicaFalou && isCliente) {
+        return "Sim";
+      }
+    }
+  } catch (e) {
+    Logger.log("Erro ao detectar retorno de mensagem no lead " + leadId + ": " + e.message);
+    return "";
+  }
+
+  return "Não";
+}
+
+
+function isDataValida_(valor) {
+  return Object.prototype.toString.call(valor) === "[object Date]" && !isNaN(valor.getTime());
+}
+
+
+function normalizarTelefone(valor) {
+  if (!valor) return "";
+
+  let digitos = String(valor).replace(/\D/g, "");
+  if (!digitos) return "";
+
+  if (digitos.startsWith("55") && digitos.length >= 12) {
+    return "+" + digitos;
+  }
+
+  if (digitos.length === 10 || digitos.length === 11) {
+    return "+55" + digitos;
+  }
+
+  return "+" + digitos;
+}
+
+function incrementarMapa_(mapa, chave) {
+  const nome = String(chave || "Vazio").trim() || "Vazio";
+  mapa[nome] = (mapa[nome] || 0) + 1;
+}
+
+function atualizarResumoControle() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const abaGeral = obterAbaGeral_(ss);
+  const dados = abaGeral.getDataRange().getValues();
+
+  let abaResumo = ss.getSheetByName(CONFIG.NOME_ABA_RESUMO);
+  if (!abaResumo) {
+    abaResumo = ss.insertSheet(CONFIG.NOME_ABA_RESUMO);
+  } else {
+    abaResumo.clearContents();
+  }
+
+  if (!dados || dados.length < 2) {
+    abaResumo.getRange(1, 1).setValue("Sem dados para resumir.");
+    return;
+  }
+
+  const linhas = dados.slice(1).filter(linha => {
+    const ignorar = String(linha[COL.IGNORAR - 1] || "").toLowerCase().trim();
+    return ignorar !== "sim" && ignorar !== "true";
+  });
+
+  const totalLeads = linhas.length;
+  const totalConvertidosTTO = linhas.filter(l => String(l[COL.CONV_TTO - 1] || "").trim() === "Sim").length;
+  const totalRetornou = linhas.filter(l => String(l[COL.RETORNOU - 1] || "").trim() === "Retornou").length;
+
+  const porUnidade = {};
+  const porStatus = {};
+  const porOrigem = {};
+
+  linhas.forEach(linha => {
+    incrementarMapa_(porUnidade, linha[COL.UNIDADE - 1]);
+    incrementarMapa_(porStatus, linha[COL.STATUS - 1]);
+    incrementarMapa_(porOrigem, linha[COL.ORIGEM - 1]);
+  });
+
+  const blocos = [];
+
+  blocos.push(["Resumo de Controle", ""]);
+  blocos.push(["", ""]);
+  blocos.push(["Total de leads", totalLeads]);
+  blocos.push(["Convertidos TTO", totalConvertidosTTO]);
+  blocos.push(["Lead retornou", totalRetornou]);
+  blocos.push(["", ""]);
+  blocos.push(["Por Unidade", ""]);
+  blocos.push(["Categoria", "Qtd"]);
+  Object.entries(porUnidade).sort((a, b) => b[1] - a[1]).forEach(([k, v]) => blocos.push([k, v]));
+  blocos.push(["", ""]);
+  blocos.push(["Por Status", ""]);
+  blocos.push(["Categoria", "Qtd"]);
+  Object.entries(porStatus).sort((a, b) => b[1] - a[1]).forEach(([k, v]) => blocos.push([k, v]));
+  blocos.push(["", ""]);
+  blocos.push(["Por Origem", ""]);
+  blocos.push(["Categoria", "Qtd"]);
+  Object.entries(porOrigem).sort((a, b) => b[1] - a[1]).forEach(([k, v]) => blocos.push([k, v]));
+
+  abaResumo.getRange(1, 1, blocos.length, 2).setValues(blocos);
+  abaResumo.autoResizeColumns(1, 2);
+}
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu("Kommo")
+    .addItem("Importar Leads", "importarLeadsKommo")
+    .addItem("Atualizar Resumo", "atualizarResumoControle")
+    .addItem("Reprocessar Mês Específico", "reprocessarMesEscolhido")
+    .addToUi();
+}
+
+function onInstall() {
+  onOpen();
+}
+
+function reprocessarLeadsNaAbaGeralPorPeriodo_(dataInicio, dataFim) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = obterAbaGeral_(ss);
+  const dados = sheet.getDataRange().getValues();
+
+  if (!dados || !dados.length) {
+    Logger.log("Planilha sem dados.");
+    return;
+  }
+
+  const mapaIds = {};
+  const ignorados = new Set();
+  const cacheContatos = {};
+  const idsProcessados = new Set();
+  const idsDuplicadosNaPlanilha = new Set();
+  const mapaStatus = buscarMapaStatus();
+
+  dados.slice(1).forEach((linha, index) => {
+    const idLead = String(linha[COL.ID - 1] || "").trim();
+    const ignorar = String(linha[COL.IGNORAR - 1] || "").toLowerCase().trim();
+
+    if (!idLeadValido_(idLead)) return;
+
+    if (ignorar === "sim" || ignorar === "true") {
+      ignorados.add(idLead);
+      return;
+    }
+
+    if (mapaIds[idLead] !== undefined) {
+      idsDuplicadosNaPlanilha.add(idLead);
+      return;
+    }
+
+    mapaIds[idLead] = index + 1;
+  });
+
+  if (idsDuplicadosNaPlanilha.size > 0) {
+    Logger.log("IDs duplicados já existentes na planilha: " + Array.from(idsDuplicadosNaPlanilha).join(", "));
+  }
+
+  const novasLinhas = [];
+  const linhasAlteradas = [];
+
+  let page = 1;
+  const maxPages = 80;
+
+  const from = Math.floor(dataInicio.getTime() / 1000);
+  const to = Math.floor(dataFim.getTime() / 1000);
+
+  while (page <= maxPages) {
+    const url = `https://${CONFIG.SUBDOMINIO}.kommo.com/api/v4/leads?with=contacts&filter[created_at][from]=${from}&filter[created_at][to]=${to}&order[created_at]=asc&limit=${CONFIG.LIMITE_POR_PAGINA}&page=${page}`;
+    const json = apiGetSemRetryVazio_(url);
+    if (!json) break;
+
+    const leads = json._embedded?.leads || [];
+    if (!leads.length) break;
+
+    for (const lead of leads) {
+      const criado = new Date(lead.created_at * 1000);
+
+      if (criado < dataInicio || criado > dataFim) {
+        continue;
+      }
+
+      const id = String(lead.id);
+
+      if (ignorados.has(id)) continue;
+      if (idsProcessados.has(id)) continue;
+      idsProcessados.add(id);
+
+      const nome = lead.name || "";
+      const origem = normalizarOrigem(extrairOrigem(lead));
+      const origemAnuncio = extrairOrigemAnuncioKommo(lead);
+      const retornou = extrairRetornouKommo(lead);
+      const status = traduzirStatus(lead, mapaStatus);
+      const unidade = extrairUnidade(lead);
+      const especialista = extrairEspecialista(lead);
+
+      let contato = null;
+      let telefone = "";
+
+      const indice = mapaIds[id];
+
+      if (indice !== undefined) {
+        const linhaAtual = dados[indice];
+        const telefoneAtual = String(linhaAtual[COL.TELEFONE - 1] || "").trim();
+
+        if (telefoneAtual) {
+          telefone = telefoneAtual;
+        } else {
+          contato = buscarContatoDoLead(lead, cacheContatos);
+          telefone = extrairTelefone(lead, contato);
+        }
+      } else {
+        contato = buscarContatoDoLead(lead, cacheContatos);
+        telefone = extrairTelefone(lead, contato);
+      }
+
+      const nomeStatusOriginal = normalizarTextoComparacao_(mapaStatus[lead.status_id] || "");
+
+      let converteuTTO = "";
+      if (
+        nomeStatusOriginal.includes("fechamento") ||
+        nomeStatusOriginal.includes("tratamento iniciado") ||
+        nomeStatusOriginal.includes("tratamento contratado") ||
+        nomeStatusOriginal.includes("sessoes iniciadas")
+      ) {
+        converteuTTO = "Sim";
+      } else if (
+        nomeStatusOriginal.includes("em negociacao") ||
+        nomeStatusOriginal.includes("tratamento nao convertido") ||
+        nomeStatusOriginal.includes("nao convertido")
+      ) {
+        converteuTTO = "Não";
+      }
+
+      if (indice !== undefined) {
+        const linhaAtual = dados[indice];
+        const novaLinha = [...linhaAtual];
+
+        novaLinha[COL.DATA - 1] = criado;
+        novaLinha[COL.UNIDADE - 1] = linhaAtual[COL.UNIDADE - 1] || unidade;
+        novaLinha[COL.NOME - 1] = nome;
+        novaLinha[COL.TELEFONE - 1] = normalizarTelefone(linhaAtual[COL.TELEFONE - 1] || telefone);
+
+        const origemAtual = linhaAtual[COL.ORIGEM - 1];
+        novaLinha[COL.ORIGEM - 1] = normalizarOrigem(origemAtual || origem);
+
+        if (origemAnuncio) {
+          novaLinha[COL.ORIGEM_ANUNCIO - 1] = origemAnuncio;
+        }
+
+        if (retornou) {
+          novaLinha[COL.RETORNOU - 1] = retornou;
+        }
+
+        if (linhaAtual[COL.STATUS - 1] === "Consulta realizada") {
+          novaLinha[COL.STATUS - 1] = "Consulta realizada";
+        } else {
+          novaLinha[COL.STATUS - 1] = status;
+        }
+
+        novaLinha[COL.ESPECIALISTA - 1] = linhaAtual[COL.ESPECIALISTA - 1] || especialista;
+
+        if (!linhaAtual[COL.CONV_TTO - 1]) {
+          novaLinha[COL.CONV_TTO - 1] = converteuTTO;
+        }
+
+        novaLinha[COL.TTO_NUM - 1] = novaLinha[COL.CONV_TTO - 1] === "Sim" ? 1 : "";
+
+        const mudou = JSON.stringify(linhaAtual) !== JSON.stringify(novaLinha);
+
+        if (mudou) {
+          dados[indice] = novaLinha;
+          linhasAlteradas.push(indice);
+        }
+      } else {
+        const novaLinha = Array(dados[0].length).fill("");
+
+        novaLinha[COL.DATA - 1] = criado;
+        novaLinha[COL.UNIDADE - 1] = unidade;
+        novaLinha[COL.NOME - 1] = nome;
+        novaLinha[COL.TELEFONE - 1] = normalizarTelefone(telefone);
+        novaLinha[COL.ORIGEM - 1] = origem;
+        novaLinha[COL.ORIGEM_ANUNCIO - 1] = origemAnuncio;
+        novaLinha[COL.RETORNOU - 1] = retornou;
+        novaLinha[COL.STATUS - 1] = status;
+        novaLinha[COL.ESPECIALISTA - 1] = especialista;
+        novaLinha[COL.CONV_TTO - 1] = converteuTTO;
+        novaLinha[COL.TTO_NUM - 1] = converteuTTO === "Sim" ? 1 : "";
+        novaLinha[COL.ID - 1] = id;
+
+        novasLinhas.push(novaLinha);
+        mapaIds[id] = dados.length + novasLinhas.length - 1;
+      }
+    }
+
+    page++;
+    Utilities.sleep(50);
+  }
+
+  dados.forEach((linha, i) => {
+    if (i === 0) return;
+    linha[COL.ORIGEM - 1] = normalizarOrigem(linha[COL.ORIGEM - 1]);
+    linha[COL.TELEFONE - 1] = normalizarTelefone(linha[COL.TELEFONE - 1]);
+  });
+
+  linhasAlteradas.forEach(indice => {
+    sheet.getRange(indice + 1, 1, 1, dados[0].length).setValues([dados[indice]]);
+  });
+
+  if (novasLinhas.length > 0) {
+    sheet.getRange(sheet.getLastRow() + 1, 1, novasLinhas.length, novasLinhas[0].length)
+      .setValues(novasLinhas);
+  }
+
+  Logger.log(`Reprocessamento geral concluido. Alteradas: ${linhasAlteradas.length}. Novas: ${novasLinhas.length}.`);
+}
+
+function reprocessarGeralJaneiro2026() {
+  const DATA_INICIO = new Date(2026, 0, 1, 0, 0, 0);
+  const DATA_FIM = new Date(2026, 0, 31, 23, 59, 59);
+
+  reprocessarLeadsNaAbaGeralPorPeriodo_(DATA_INICIO, DATA_FIM);
+}
+
+function idLeadValido_(valor) {
+  const id = String(valor || "").trim();
+  if (!id) return false;
+
+  const texto = id.toUpperCase();
+
+  const invalidados = [
+    "SIM",
+    "NAO",
+    "NÃO",
+    "TRUE",
+    "FALSE",
+    "VERDADEIRO",
+    "FALSO"
+  ];
+
+  if (invalidados.includes(texto)) {
+    return false;
+  }
+
+  return /^\d+$/.test(id);
+}
+
+
+function apiGetSemRetryVazio_(url) {
+  const response = UrlFetchApp.fetch(url, {
+    method: "get",
+    muteHttpExceptions: true,
+    headers: {
+      Authorization: "Bearer " + getAccessToken()
+    }
+  });
+
+  const status = response.getResponseCode();
+  const body = response.getContentText();
+
+  if (status < 200 || status >= 300) {
+    Logger.log(`Erro API ${status} | URL: ${url} | Body: ${body}`);
+    throw new Error(`Falha na API Kommo. HTTP ${status}`);
+  }
+
+  if (!body || !body.trim()) {
+    Logger.log(`Resposta vazia da API | URL: ${url}`);
+    return null;
+  }
+
+  try {
+    return JSON.parse(body);
+  } catch (e) {
+    Logger.log(`JSON invalido | URL: ${url} | Body: ${body}`);
+    throw new Error("A API Kommo retornou JSON invalido.");
+  }
+}
+
+function reprocessarGeralJanParte1() {
+  const DATA_INICIO = new Date(2026, 0, 1, 0, 0, 0);
+  const DATA_FIM = new Date(2026, 0, 10, 23, 59, 59);
+
+  reprocessarLeadsNaAbaGeralPorPeriodo_(DATA_INICIO, DATA_FIM);
+}
+
+function reprocessarGeralJanParte2() {
+  const DATA_INICIO = new Date(2026, 0, 11, 0, 0, 0);
+  const DATA_FIM = new Date(2026, 0, 20, 23, 59, 59);
+
+  reprocessarLeadsNaAbaGeralPorPeriodo_(DATA_INICIO, DATA_FIM);
+}
+
+function reprocessarGeralJanParte3() {
+  const DATA_INICIO = new Date(2026, 0, 21, 0, 0, 0);
+  const DATA_FIM = new Date(2026, 0, 31, 23, 59, 59);
+
+  reprocessarLeadsNaAbaGeralPorPeriodo_(DATA_INICIO, DATA_FIM);
+}
+
+
+function reprocessarGeralFevereiro2026() {
+  const DATA_INICIO = new Date(2026, 1, 1, 0, 0, 0);
+  const DATA_FIM = new Date(2026, 1, 28, 23, 59, 59);
+
+  reprocessarLeadsNaAbaGeralPorPeriodo_(DATA_INICIO, DATA_FIM);
+}
+
+function reprocessarGeralMarco2026() {
+  const DATA_INICIO = new Date(2026, 2, 1, 0, 0, 0);
+  const DATA_FIM = new Date(2026, 2, 31, 23, 59, 59);
+
+  reprocessarLeadsNaAbaGeralPorPeriodo_(DATA_INICIO, DATA_FIM);
+}
+
+function reprocessarGeralAbril2026() {
+  const DATA_INICIO = new Date(2026, 3, 1, 0, 0, 0);
+  const DATA_FIM = new Date(2026, 3, 30, 23, 59, 59);
+
+  reprocessarLeadsNaAbaGeralPorPeriodo_(DATA_INICIO, DATA_FIM);
+}
+
+function reprocessarGeralMaio2026() {
+  const DATA_INICIO = new Date(2026, 4, 1, 0, 0, 0);
+  const DATA_FIM = new Date(2026, 4, 31, 23, 59, 59);
+
+  reprocessarLeadsNaAbaGeralPorPeriodo_(DATA_INICIO, DATA_FIM);
+}
+
+function reprocessarMesEscolhido() {
+  const ui = SpreadsheetApp.getUi();
+  const resposta = ui.prompt(
+    "Reprocessar mês",
+    "Digite o mês no formato AAAA-MM. Ex: 2026-06",
+    ui.ButtonSet.OK_CANCEL
+  );
+
+  if (resposta.getSelectedButton() !== ui.Button.OK) {
+    return;
+  }
+
+  const texto = String(resposta.getResponseText() || "").trim();
+
+  if (!/^\d{4}-\d{2}$/.test(texto)) {
+    ui.alert("Formato inválido. Use AAAA-MM, por exemplo: 2026-06");
+    return;
+  }
+
+  const partes = texto.split("-");
+  const ano = Number(partes[0]);
+  const mes = Number(partes[1]);
+
+  if (mes < 1 || mes > 12) {
+    ui.alert("Mês inválido.");
+    return;
+  }
+
+  iniciarReprocessamentoMensal_(ano, mes);
+  ui.alert(`Reprocessamento iniciado para ${texto}. Ele continuará automaticamente em blocos.`);
+}
+
+function iniciarReprocessamentoMensal_(ano, mes) {
+  limparGatilhosReprocessamentoMensal_();
+
+  const props = PropertiesService.getScriptProperties();
+  props.setProperty("REPROC_ANO", String(ano));
+  props.setProperty("REPROC_MES", String(mes));
+  props.setProperty("REPROC_DIA_ATUAL", "1");
+  props.setProperty("REPROC_EM_ANDAMENTO", "true");
+
+  continuarReprocessamentoMensal_();
+}
+
+function continuarReprocessamentoMensal_() {
+  const props = PropertiesService.getScriptProperties();
+
+  const emAndamento = props.getProperty("REPROC_EM_ANDAMENTO");
+  if (emAndamento !== "true") {
+    return;
+  }
+
+  const ano = Number(props.getProperty("REPROC_ANO"));
+  const mes = Number(props.getProperty("REPROC_MES"));
+  const diaAtual = Number(props.getProperty("REPROC_DIA_ATUAL"));
+
+  if (!ano || !mes || !diaAtual) {
+    finalizarReprocessamentoMensal_();
+    return;
+  }
+
+  const ultimoDiaDoMes = new Date(ano, mes, 0).getDate();
+  const diaFinalBloco = Math.min(diaAtual + 4, ultimoDiaDoMes);
+
+  const dataInicio = new Date(ano, mes - 1, diaAtual, 0, 0, 0);
+  const dataFim = new Date(ano, mes - 1, diaFinalBloco, 23, 59, 59);
+
+  Logger.log(`Reprocessando bloco ${ano}-${String(mes).padStart(2, "0")} | ${diaAtual} até ${diaFinalBloco}`);
+
+  reprocessarLeadsNaAbaGeralPorPeriodo_(dataInicio, dataFim);
+
+  const proximoDia = diaFinalBloco + 1;
+
+  if (proximoDia > ultimoDiaDoMes) {
+    finalizarReprocessamentoMensal_();
+    Logger.log(`Reprocessamento mensal concluído para ${ano}-${String(mes).padStart(2, "0")}`);
+    return;
+  }
+
+  props.setProperty("REPROC_DIA_ATUAL", String(proximoDia));
+  agendarProximaExecucaoReprocessamentoMensal_();
+}
+
+function agendarProximaExecucaoReprocessamentoMensal_() {
+  limparGatilhosReprocessamentoMensal_();
+
+  ScriptApp.newTrigger("continuarReprocessamentoMensal_")
+    .timeBased()
+    .after(60 * 1000)
+    .create();
+}
+
+function limparGatilhosReprocessamentoMensal_() {
+  const triggers = ScriptApp.getProjectTriggers();
+
+  triggers.forEach(trigger => {
+    if (trigger.getHandlerFunction() === "continuarReprocessamentoMensal_") {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  });
+}
+
+function finalizarReprocessamentoMensal_() {
+  limparGatilhosReprocessamentoMensal_();
+
+  const props = PropertiesService.getScriptProperties();
+  props.deleteProperty("REPROC_ANO");
+  props.deleteProperty("REPROC_MES");
+  props.deleteProperty("REPROC_DIA_ATUAL");
+  props.deleteProperty("REPROC_EM_ANDAMENTO");
+}
+
